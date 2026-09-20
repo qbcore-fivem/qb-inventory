@@ -1,977 +1,336 @@
-const InventoryContainer = Vue.createApp({
-    data() {
-        return this.getInitialState();
-    },
-    computed: {
-        playerWeight() {
-            const weight = Object.values(this.playerInventory).reduce((total, item) => {
-                if (item && item.weight !== undefined && item.amount !== undefined) {
-                    return total + item.weight * item.amount;
+/* lx-inventory NUI — vanilla JS on the LXR UI kit. Same messages in, same callbacks out as qb-inventory 2.x.
+   Resource name comes from GetParentResourceName(), so the folder can be lx-inventory or qb-inventory. */
+(() => {
+    'use strict';
+    const RES = typeof GetParentResourceName === 'function' ? GetParentResourceName() : 'qb-inventory';
+    const post = (name, body) => fetch(`https://${RES}/${name}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) })
+        .then(r => r.json().catch(() => null)).catch(() => null);
+    const $ = id => document.getElementById(id);
+    const el = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
+    const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const kg = g => (g / 1000).toFixed(1);
+
+    // ─────────────────────────────────────────────── state
+    const S = {
+        open: false, maxWeight: 0, slots: 0,
+        player: {}, playerLabel: 'Inventory',
+        other: {}, otherName: '', otherLabel: 'Drop', otherMax: 1000000, otherSlots: 100, hasOther: false, isShop: false,
+        amount: null,
+        drag: null,          // { item, slot, inv, ghost }
+        ctxItem: null,
+        weapon: null, attachments: [],
+        hotbar: [],
+    };
+    const inv = t => t === 'player' ? S.player : S.other;
+    const weightOf = t => Object.values(inv(t)).reduce((a, i) => a + (i && i.weight ? i.weight * i.amount : 0), 0);
+    const maxOf = t => t === 'player' ? S.maxWeight : S.otherMax;
+    const slotsOf = t => t === 'player' ? S.slots : S.otherSlots;
+    const amount = () => (S.amount !== null && S.amount > 0) ? S.amount : null;
+    const nextFree = t => { for (let s = 1; s <= slotsOf(t); s++) if (!inv(t)[s]) return s; return null; };
+    const fill = data => { const out = {}; if (!data) return out; (Array.isArray(data) ? data : Object.values(data)).forEach(i => { if (i && i.slot) out[i.slot] = i; }); return out; };
+
+    // ─────────────────────────────────────────────── render
+    function slotNode(item, slot, t, withLabel) {
+        const n = el('div', 'slot' + (item ? ' has' : ''));
+        n.dataset.slot = slot; n.dataset.inv = t;
+        if (t === 'player' && slot <= 5) n.appendChild(el('span', 'slot-key', String(slot)));
+        if (item) {
+            const img = el('div', 'slot-img'); const i = el('img'); i.src = 'images/' + item.image; i.alt = ''; img.appendChild(i); n.appendChild(img);
+            n.appendChild(el('span', 'slot-amount', 'x' + item.amount));
+            if (S.isShop && t === 'other' && item.price != null) n.appendChild(el('span', 'slot-price', '$' + item.price));
+            if (withLabel) n.appendChild(el('span', 'slot-label', esc(item.label)));
+            const q = el('div', 'slot-quality');
+            if (item.info && 'quality' in item.info) { const v = Math.max(0, Math.min(100, Number(item.info.quality))); const f = el('i', v <= 25 ? 'low' : v <= 75 ? 'mid' : ''); f.style.width = v + '%'; q.appendChild(f); }
+            n.appendChild(q);
+        }
+        return n;
+    }
+    function renderGrid(t) {
+        const grid = $(t === 'player' ? 'player-grid' : 'other-grid');
+        const frag = document.createDocumentFragment();
+        for (let s = 1; s <= slotsOf(t); s++) frag.appendChild(slotNode(inv(t)[s], s, t, false));
+        grid.replaceChildren(frag);
+        renderWeight(t);
+    }
+    function renderWeight(t) {
+        const w = weightOf(t), m = maxOf(t), pct = m > 0 ? Math.min(100, (w / m) * 100) : 0;
+        const cls = pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : '';
+        const label = $(t === 'player' ? 'player-weight' : 'other-weight'); label.textContent = `${kg(w)} / ${kg(m)} kg`; label.className = 'inv-weight lxr-mono ' + cls;
+        const bar = $(t === 'player' ? 'player-meter' : 'other-meter'); bar.style.width = pct + '%'; bar.className = 'lxr-meter-fill ' + cls;
+    }
+    function renderAll() { renderGrid('player'); if (S.hasOther) renderGrid('other'); $('panel-other').classList.toggle('hidden', !S.hasOther); $('other-label').textContent = S.otherLabel; $('hint-rmb').textContent = S.isShop ? 'buy 1' : S.hasOther ? 'move' : 'menu'; }
+
+    // ─────────────────────────────────────────────── open / update / close
+    function openInventory(d) {
+        if (S.hotbar.length) toggleHotbar({ open: false });
+        S.open = true; S.maxWeight = d.maxweight || 0; S.slots = d.slots || 0;
+        S.player = fill(d.inventory); S.other = {}; S.hasOther = false; S.isShop = false; S.otherName = ''; S.otherLabel = 'Drop';
+        if (d.other) {
+            S.other = fill(d.other.inventory); S.otherName = d.other.name || ''; S.otherLabel = d.other.label || 'Drop';
+            S.otherMax = d.other.maxweight || 1000000; S.otherSlots = d.other.slots || 100; S.isShop = S.otherName.startsWith('shop-'); S.hasOther = true;
+        }
+        $('inventory').classList.remove('hidden'); renderAll();
+    }
+    function updateInventory(d) {
+        S.player = fill(d.inventory);
+        if (d.otherItems) S.other = fill(d.otherItems);
+        renderAll();
+        if (d.errorSlot) slotError(d.errorSlot, d.errorInventory === 'player' || !d.errorInventory ? 'player' : 'other');
+    }
+    function closeInventory() {
+        clearDrag(); hideCtx(); hideTip(); closeAttachments();
+        const name = S.otherName;
+        S.open = false; S.player = {}; S.other = {}; S.hasOther = false; S.amount = null; $('amount').value = '';
+        $('inventory').classList.add('hidden');
+        post('CloseInventory', { name });
+    }
+
+    // ─────────────────────────────────────────────── server sync
+    function sync(fromT, toT, fromSlot, toSlot, fromAmount, toAmount) {
+        post('SetInventoryData', { fromInventory: fromT === 'other' ? S.otherName : fromT, toInventory: toT === 'other' ? S.otherName : toT, fromSlot, toSlot, fromAmount, toAmount });
+    }
+    function slotError(slot, t = 'player') {
+        const n = document.querySelector(`#${t === 'player' ? 'player-grid' : 'other-grid'} [data-slot="${slot}"]`);
+        if (n) { n.classList.add('error'); setTimeout(() => n.classList.remove('error'), 900); }
+        post('PlayDropFail', {});
+    }
+
+    // ─────────────────────────────────────────────── moves (same rules as qb-inventory 2.x)
+    function moveItem(srcT, srcSlot, dstT, dstSlot) {
+        try {
+            if (S.isShop && srcT === 'other' && dstT === 'other') return;
+            const src = inv(srcT), dst = inv(dstT);
+            const item = src[srcSlot]; if (!item) throw new Error('empty source');
+            const n = amount() ?? item.amount; if (item.amount < n) throw new Error('not enough');
+            if (srcT !== dstT && weightOf(dstT) + item.weight * n > maxOf(dstT)) throw new Error('too heavy');
+            const target = dst[dstSlot];
+            if (target) {
+                if (target.name === item.name && target.unique) { slotError(srcSlot, srcT); return; }
+                if (target.name === item.name) {
+                    target.amount += n; item.amount -= n; if (item.amount <= 0) delete src[srcSlot];
+                    sync(srcT, dstT, srcSlot, dstSlot, item.amount, n);
+                } else {                                                  // swap
+                    src[srcSlot] = target; dst[dstSlot] = item; target.slot = srcSlot; item.slot = dstSlot;
+                    sync(srcT, dstT, srcSlot, dstSlot, item.amount, target.amount);
                 }
-                return total;
-            }, 0);
-            return isNaN(weight) ? 0 : weight;
-        },
-        otherInventoryWeight() {
-            const weight = Object.values(this.otherInventory).reduce((total, item) => {
-                if (item && item.weight !== undefined && item.amount !== undefined) {
-                    return total + item.weight * item.amount;
-                }
-                return total;
-            }, 0);
-            return isNaN(weight) ? 0 : weight;
-        },
-        weightBarClass() {
-            const weightPercentage = (this.playerWeight / this.maxWeight) * 100;
-            if (weightPercentage < 50) {
-                return "low";
-            } else if (weightPercentage < 75) {
-                return "medium";
             } else {
-                return "high";
+                item.amount -= n; if (item.amount <= 0) delete src[srcSlot];
+                dst[dstSlot] = { ...item, amount: n, slot: dstSlot };
+                sync(srcT, dstT, srcSlot, dstSlot, item.amount, n);
             }
-        },
-        otherWeightBarClass() {
-            const weightPercentage = (this.otherInventoryWeight / this.otherInventoryMaxWeight) * 100;
-            if (weightPercentage < 50) {
-                return "low";
-            } else if (weightPercentage < 75) {
-                return "medium";
-            } else {
-                return "high";
+            renderAll();
+        } catch (e) { slotError(srcSlot, srcT); }
+    }
+    function quickMove(item, srcT) {                                     // right-click with two panels open
+        const dstT = srcT === 'player' ? 'other' : 'player';
+        const src = inv(srcT), dst = inv(dstT);
+        const n = amount() ?? 1;
+        const it = src[item.slot]; if (!it || it.amount < n) return slotError(item.slot, srcT);
+        if (weightOf(dstT) + it.weight * n > maxOf(dstT)) return slotError(item.slot, srcT);
+        let dstSlot;
+        const stack = !it.unique && Object.values(dst).find(x => x && x.name === it.name);
+        if (stack) { stack.amount += n; dstSlot = stack.slot; }
+        else { dstSlot = nextFree(dstT); if (dstSlot === null) return slotError(item.slot, srcT); dst[dstSlot] = { ...it, amount: n, slot: dstSlot }; }
+        it.amount -= n; if (it.amount <= 0) delete src[item.slot];
+        renderAll(); sync(srcT, dstT, item.slot, dstSlot, it.amount, n);
+    }
+    async function purchase(dstSlot, srcSlot, item, n) {
+        const ok = await post('AttemptPurchase', { item, amount: n || item.amount, shop: S.otherName });
+        if (!ok) return slotError(srcSlot, 'other');
+        const take = n ?? item.amount; if (item.amount < take) return slotError(srcSlot, 'other');
+        const dst = S.player; let target = dst[dstSlot];
+        if (!target || target.name !== item.name) {
+            const found = Object.values(dst).find(x => x && x.name === item.name && !x.unique);
+            if (found) found.amount += take;
+            else { const free = nextFree('player'); if (free === null) return slotError(srcSlot, 'other'); dst[free] = { ...item, amount: take, slot: free }; }
+        } else target.amount += take;
+        item.amount -= take; if (item.amount <= 0) delete S.other[srcSlot];
+        renderAll();
+    }
+    async function dropItem(item, qty) {
+        const key = Object.keys(S.player).find(k => S.player[k] && S.player[k].slot === item.slot); if (!key) return;
+        let n = qty === 'half' ? Math.ceil(item.amount / 2) : qty === 'all' ? item.amount : Number(qty) || 1; n = Math.min(n, item.amount);
+        const dropped = { ...item, amount: n, slot: 1, inventory: 'other' };
+        const res = await post('DropItem', { ...dropped, fromSlot: item.slot });
+        if (!res) return slotError(item.slot);
+        if (n >= item.amount) delete S.player[key]; else S.player[key].amount -= n;
+        S.other = { 1: dropped }; S.otherName = res; S.otherLabel = res; S.hasOther = true; S.isShop = false; S.otherMax = 1000000; S.otherSlots = 100;
+        renderAll();
+    }
+    async function giveItem(item, qty) {
+        if (!Object.values(S.player).some(x => x && x.name === item.name)) return;
+        const n = qty === 'half' ? Math.ceil(item.amount / 2) : qty === 'all' ? item.amount : Number(qty) || 1;
+        if (n > item.amount) return;
+        const ok = await post('GiveItem', { item, amount: n, slot: item.slot, info: item.info });
+        if (!ok) return;
+        S.player[item.slot].amount -= n; if (S.player[item.slot].amount <= 0) delete S.player[item.slot];
+        renderAll();
+    }
+    async function useItem(item) {
+        if (!item || item.useable === false || !S.player[item.slot]) return;
+        await post('UseItem', { inventory: 'player', item });
+        if (item.shouldClose) closeInventory();
+    }
+    function splitItem(item, t) {
+        const ref = inv(t); if (!item || item.amount <= 1) return;
+        const orig = Object.keys(ref).find(k => ref[k] === item); const free = nextFree(t);
+        if (orig === undefined || free === null) return;
+        const half = Math.ceil(item.amount / 2);
+        ref[free] = { ...item, amount: half, slot: free }; ref[orig] = { ...item, amount: Math.floor(item.amount / 2) };
+        renderAll(); sync(t, t, Number(orig), free, item.amount, half);
+    }
+
+    // ─────────────────────────────────────────────── drag & drop
+    function startDrag(e, slot, t, src) {
+        const item = inv(t)[slot]; if (!item || !src) return;
+        const ghost = src.cloneNode(true); ghost.classList.add('ghost'); ghost.classList.remove('has');
+        document.body.appendChild(ghost); src.classList.add('dragging');
+        S.drag = { item, slot, inv: t, ghost, src };
+        placeGhost(e); hideCtx(); hideTip();
+    }
+    function placeGhost(e) { const g = S.drag.ghost; g.style.left = (e.clientX - g.offsetWidth / 2) + 'px'; g.style.top = (e.clientY - g.offsetHeight / 2) + 'px'; }
+    function clearDrag() { if (!S.drag) return; S.drag.ghost.remove(); S.drag.src.classList.remove('dragging'); document.querySelectorAll('.slot.over').forEach(n => n.classList.remove('over')); S.drag = null; }
+    function endDrag(e) {
+        const d = S.drag; if (!d) return;
+        const under = document.elementsFromPoint(e.clientX, e.clientY);
+        const target = under.find(n => n.classList && n.classList.contains('slot') && n.dataset.inv);
+        if (target) {
+            const t = target.dataset.inv, slot = Number(target.dataset.slot);
+            if (!(t === d.inv && slot === d.slot)) {
+                if (S.isShop && d.inv === 'other' && t === 'player') {
+                    const ex = S.player[slot];
+                    if (ex && (ex.name !== d.item.name || ex.unique)) slotError(d.slot, 'other'); else purchase(slot, d.slot, d.item, amount());
+                } else moveItem(d.inv, d.slot, t, slot);
             }
-        },
-        shouldCenterInventory() {
-            return this.isOtherInventoryEmpty;
-        },
-    },
-    watch: {
-        transferAmount(newVal) {
-            if (newVal !== null && newVal < 1) this.transferAmount = 1;
-        },
-    },
-    methods: {
-        getInitialState() {
-            return {
-                // Config Options
-                maxWeight: 0,
-                totalSlots: 0,
-                // Escape Key
-                isInventoryOpen: false,
-                // Single pane
-                isOtherInventoryEmpty: true,
-                // Error handling
-                errorSlot: null,
-                // Player Inventory
-                playerInventory: {},
-                inventoryLabel: "Inventory",
-                totalWeight: 0,
-                // Other inventory
-                otherInventory: {},
-                otherInventoryName: "",
-                otherInventoryLabel: "Drop",
-                otherInventoryMaxWeight: 1000000,
-                otherInventorySlots: 100,
-                isShopInventory: false,
-                // Where item is coming from
-                inventory: "",
-                // Context Menu
-                showContextMenu: false,
-                contextMenuPosition: { top: "0px", left: "0px" },
-                contextMenuItem: null,
-                showSubmenu: false,
-                // Hotbar
-                showHotbar: false,
-                hotbarItems: [],
-                // Notification box
-                showNotification: false,
-                notificationText: "",
-                notificationImage: "",
-                notificationType: "added",
-                notificationAmount: 1,
-                // Required items box
-                showRequiredItems: false,
-                requiredItems: [],
-                // Attachments
-                selectedWeapon: null,
-                showWeaponAttachments: false,
-                selectedWeaponAttachments: [],
-                // Dragging and dropping
-                currentlyDraggingItem: null,
-                currentlyDraggingSlot: null,
-                dragStartX: 0,
-                dragStartY: 0,
-                ghostElement: null,
-                dragStartInventoryType: "player",
-                transferAmount: null,
-            };
-        },
-        openInventory(data) {
-            if (this.showHotbar) {
-                this.toggleHotbar(false);
+        } else if (!S.hasOther && d.inv === 'player' && !under.some(n => n.classList && (n.classList.contains('inv-grid') || n.classList.contains('inv-panel')))) {
+            dropItem(d.item, 'all');                                      // dragged out of the panel → drop on the ground
+        }
+        clearDrag();
+    }
+
+    // ─────────────────────────────────────────────── context menu · tooltip
+    function showCtx(e, item) {
+        S.ctxItem = item; const m = $('ctx');
+        $('ctx-name').textContent = item.label; $('ctx-use').classList.toggle('hidden', !item.useable);
+        const weapon = String(item.name).includes('weapon_'); $('ctx-serial').classList.toggle('hidden', !weapon); $('ctx-attach').classList.toggle('hidden', !weapon);
+        m.classList.remove('hidden');
+        const w = m.offsetWidth, h = m.offsetHeight; m.style.left = Math.min(e.clientX, innerWidth - w - 8) + 'px'; m.style.top = Math.min(e.clientY, innerHeight - h - 8) + 'px';
+    }
+    function hideCtx() { $('ctx').classList.add('hidden'); S.ctxItem = null; }
+    $('ctx').addEventListener('click', e => {
+        const b = e.target.closest('[data-act]'); if (!b || !S.ctxItem) return;
+        const it = S.ctxItem, act = b.dataset.act, qty = b.dataset.qty;
+        if (act === 'use') useItem(it); else if (act === 'give') giveItem(it, qty); else if (act === 'drop') dropItem(it, qty);
+        else if (act === 'split') splitItem(it, 'player'); else if (act === 'serial') copySerial(it); else if (act === 'attach') openAttachments(it);
+        hideCtx();
+    });
+    function tipHtml(item) {
+        const desc = (item.info && item.info.description) || item.description || 'No description available.';
+        let h = `<div class="tip-name">${esc(item.label)}</div><div class="tip-rule"></div>`;
+        if (item.info && Object.keys(item.info).length && item.info.display !== false) {
+            for (const [k, v] of Object.entries(item.info)) {
+                if (k === 'description' || k === 'display') continue;
+                const val = k === 'attachments' ? (Object.keys(v || {}).length ? 'yes' : 'no') : (typeof v === 'object' ? JSON.stringify(v) : v);
+                h += `<div class="tip-kv"><b>${esc(k.replace(/_/g, ' '))}</b><span>${esc(val)}</span></div>`;
             }
+            h += '<div class="tip-rule"></div>';
+        }
+        h += `<div class="tip-desc">${esc(desc).replace(/\n/g, '<br>')}</div><div class="tip-weight">${item.weight != null ? kg(item.weight) + ' kg' : '— kg'}</div>`;
+        return h;
+    }
+    function showTip(e, item) { const t = $('tip'); t.innerHTML = tipHtml(item); t.classList.remove('hidden'); moveTip(e); }
+    function moveTip(e) { const t = $('tip'); if (t.classList.contains('hidden')) return; const w = t.offsetWidth, h = t.offsetHeight; t.style.left = Math.min(e.clientX + 16, innerWidth - w - 8) + 'px'; t.style.top = Math.min(e.clientY + 16, innerHeight - h - 8) + 'px'; }
+    function hideTip() { $('tip').classList.add('hidden'); }
+    function copySerial(item) { const s = item.info && item.info.serie; if (!s) return; const ta = el('textarea'); ta.value = s; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
 
-            this.isInventoryOpen = true;
-            this.maxWeight = data.maxweight;
-            this.totalSlots = data.slots;
-            this.playerInventory = {};
-            this.otherInventory = {};
+    // ─────────────────────────────────────────────── weapon attachments
+    async function openAttachments(item) {
+        S.weapon = item; S.attachments = [];
+        $('attach-title').textContent = item.label; $('attach-weapon-img').src = 'images/' + item.image; $('attach-list').replaceChildren();
+        $('attachments').classList.remove('hidden');
+        const data = await post('GetWeaponData', { weapon: item.name, ItemData: item });
+        S.attachments = (data && data.AttachmentData) || []; renderAttachments();
+    }
+    function renderAttachments() {
+        const list = $('attach-list'); list.replaceChildren();
+        S.attachments.forEach((a, i) => { const n = el('div', 'slot has'); const img = el('div', 'slot-img'); const im = el('img'); im.src = 'images/' + a.attachment + '.png'; img.appendChild(im); n.appendChild(img); n.appendChild(el('span', 'slot-label', esc(a.label || a.attachment))); n.addEventListener('click', () => removeAttachment(i)); list.appendChild(n); });
+        if (!S.attachments.length) list.appendChild(el('div', 'lxr-mono inv-field-label', 'no attachments'));
+    }
+    async function removeAttachment(i) {
+        const a = S.attachments[i]; if (!a || !S.weapon) return;
+        S.attachments.splice(i, 1); renderAttachments();
+        const res = await post('RemoveAttachment', { AttachmentData: a, WeaponData: S.weapon });
+        if (!res) { S.attachments.splice(i, 0, a); renderAttachments(); return; }
+        S.weapon = res.WeaponData || S.weapon; if (res.Attachments) { S.attachments = res.Attachments; renderAttachments(); }
+        const free = nextFree('player'); if (free !== null && res.itemInfo) { res.itemInfo.amount = 1; S.player[free] = { ...res.itemInfo, slot: free }; renderAll(); }
+    }
+    function closeAttachments() { $('attachments').classList.add('hidden'); S.weapon = null; S.attachments = []; }
+    $('attach-close').addEventListener('click', closeAttachments);
 
-            if (data.inventory) {
-                if (Array.isArray(data.inventory)) {
-                    data.inventory.forEach((item) => {
-                        if (item && item.slot) {
-                            this.playerInventory[item.slot] = item;
-                        }
-                    });
-                } else if (typeof data.inventory === "object") {
-                    for (const key in data.inventory) {
-                        const item = data.inventory[key];
-                        if (item && item.slot) {
-                            this.playerInventory[item.slot] = item;
-                        }
-                    }
-                }
-            }
+    // ─────────────────────────────────────────────── HUD: hotbar · item box · required
+    function toggleHotbar(d) {
+        const h = $('hotbar');
+        if (d.open) { S.hotbar = d.items || []; h.replaceChildren(); for (let s = 1; s <= 5; s++) h.appendChild(slotNode(S.hotbar[s - 1] || null, s, 'player', true)); h.classList.remove('hidden'); }
+        else { S.hotbar = []; h.classList.add('hidden'); }
+    }
+    let boxTimer = null;
+    function itemBox(d) {
+        const b = $('itembox'); const kind = d.type === 'add' ? 'Received' : d.type === 'use' ? 'Used' : 'Removed';
+        $('itembox-kind').textContent = kind; $('itembox-kind').className = 'itembox-kind lxr-mono ' + kind.toLowerCase();
+        $('itembox-img').src = 'images/' + d.item.image; $('itembox-label').textContent = d.item.label; $('itembox-amount').textContent = 'x' + (d.amount || 1);
+        b.classList.remove('hidden', 'out'); clearTimeout(boxTimer);
+        boxTimer = setTimeout(() => { b.classList.add('out'); setTimeout(() => b.classList.add('hidden'), 320); }, 3000);
+    }
+    function requiredItems(d) {
+        const r = $('required');
+        if (d.toggle) { r.replaceChildren(); (d.items || []).forEach(i => { const n = el('div', 'slot has'); const img = el('div', 'slot-img'); const im = el('img'); im.src = 'images/' + i.image; img.appendChild(im); n.appendChild(img); n.appendChild(el('span', 'slot-label', esc(i.label))); r.appendChild(n); }); r.classList.remove('hidden'); }
+        else setTimeout(() => { r.classList.add('hidden'); r.replaceChildren(); }, 100);
+    }
 
-            if (data.other) {
-                if (data.other && data.other.inventory) {
-                    if (Array.isArray(data.other.inventory)) {
-                        data.other.inventory.forEach((item) => {
-                            if (item && item.slot) {
-                                this.otherInventory[item.slot] = item;
-                            }
-                        });
-                    } else if (typeof data.other.inventory === "object") {
-                        for (const key in data.other.inventory) {
-                            const item = data.other.inventory[key];
-                            if (item && item.slot) {
-                                this.otherInventory[item.slot] = item;
-                            }
-                        }
-                    }
-                }
-
-                this.otherInventoryName = data.other.name;
-                this.otherInventoryLabel = data.other.label;
-                this.otherInventoryMaxWeight = data.other.maxweight;
-                this.otherInventorySlots = data.other.slots;
-
-                if (this.otherInventoryName.startsWith("shop-")) {
-                    this.isShopInventory = true;
-                } else {
-                    this.isShopInventory = false;
-                }
-
-                this.isOtherInventoryEmpty = false;
-            }
-        },
-        updateInventory(data) {
-            this.playerInventory = {};
-
-            if (data.inventory) {
-                if (Array.isArray(data.inventory)) {
-                    data.inventory.forEach((item) => {
-                        if (item && item.slot) {
-                            this.playerInventory[item.slot] = item;
-                        }
-                    });
-                } else if (typeof data.inventory === "object") {
-                    for (const key in data.inventory) {
-                        const item = data.inventory[key];
-                        if (item && item.slot) {
-                            this.playerInventory[item.slot] = item;
-                        }
-                    }
-                }
-            }
-
-            if (data.otherItems) {
-                this.otherInventory = {};
-                if (Array.isArray(data.otherItems)) {
-                    data.otherItems.forEach((item) => {
-                        if (item && item.slot) {
-                            this.otherInventory[item.slot] = item;
-                        }
-                    });
-                } else if (typeof data.otherItems === "object") {
-                    for (const key in data.otherItems) {
-                        const item = data.otherItems[key];
-                        if (item && item.slot) {
-                            this.otherInventory[item.slot] = item;
-                        }
-                    }
-                }
-            }
-
-            if (data.errorSlot)
-                this.inventoryError(data.errorSlot, data.errorInventory); // pass from inventory for from errors
-        },
-        async closeInventory() {
-            this.clearDragData();
-            let inventoryName = this.otherInventoryName;
-            Object.assign(this, this.getInitialState());
-            try {
-                await axios.post("https://qb-inventory/CloseInventory", { name: inventoryName });
-            } catch (error) {
-                console.error("Error closing inventory:", error);
-            }
-        },
-        clearTransferAmount() {
-            this.transferAmount = null;
-        },
-        getItemInSlot(slot, inventoryType) {
-            if (inventoryType === "player") {
-                return this.playerInventory[slot] || null;
-            } else if (inventoryType === "other") {
-                return this.otherInventory[slot] || null;
-            }
-            return null;
-        },
-        getHotbarItemInSlot(slot) {
-            return this.hotbarItems[slot - 1] || null;
-        },
-        containerMouseDownAction(event) {
-            if (event.button === 0 && this.showContextMenu) {
-                this.showContextMenu = false;
-            }
-        },
-        handleMouseDown(event, slot, inventory) {
-            if (event.button === 1) return; // skip middle mouse
-            event.preventDefault();
-            const itemInSlot = this.getItemInSlot(slot, inventory);
-            if (event.button === 0) {
-                if (event.shiftKey && itemInSlot) {
-                    this.splitAndPlaceItem(itemInSlot, inventory);
-                } else {
-                    this.startDrag(event, slot, inventory);
-                }
-            } else if (event.button === 2 && itemInSlot) {
-                if (this.otherInventoryName.startsWith("shop-")) {
-                    this.handlePurchase(slot, itemInSlot.slot, itemInSlot, 1);
-                    return;
-                }
-                if (!this.isOtherInventoryEmpty) {
-                    this.moveItemBetweenInventories(itemInSlot, inventory);
-                } else {
-                    this.showContextMenuOptions(event, itemInSlot);
-                }
-            }
-        },
-        moveItemBetweenInventories(item, sourceInventoryType) {
-            const sourceInventory = sourceInventoryType === "player" ? this.playerInventory : this.otherInventory;
-            const targetInventory = sourceInventoryType === "player" ? this.otherInventory : this.playerInventory;
-            const targetWeight = sourceInventoryType === "player" ? this.otherInventoryWeight : this.playerWeight;
-            const maxTargetWeight = sourceInventoryType === "player" ? this.otherInventoryMaxWeight : this.maxWeight;
-            const amountToTransfer = this.transferAmount !== null ? this.transferAmount : 1;
-            let targetSlot = null;
-
-            const sourceItem = sourceInventory[item.slot];
-            if (!sourceItem || sourceItem.amount < amountToTransfer) {
-                this.inventoryError(item.slot);
-                return;
-            }
-
-            const totalWeightAfterTransfer = targetWeight + sourceItem.weight * amountToTransfer;
-
-            if (totalWeightAfterTransfer > maxTargetWeight) {
-                this.inventoryError(item.slot);
-                return;
-            }
-
-            if (item.unique) {
-                targetSlot = this.findNextAvailableSlot(targetInventory);
-                if (targetSlot === null) {
-                    this.inventoryError(item.slot);
-                    return;
-                }
-
-                const newItem = {
-                    ...item,
-                    inventory: sourceInventoryType === "player" ? "other" : "player",
-                    amount: amountToTransfer,
-                };
-                targetInventory[targetSlot] = newItem;
-                newItem.slot = targetSlot;
-            } else {
-                const targetItemKey = Object.keys(targetInventory).find((key) => targetInventory[key] && targetInventory[key].name === item.name);
-                const targetItem = targetInventory[targetItemKey];
-
-                if (!targetItem) {
-                    const newItem = {
-                        ...item,
-                        inventory: sourceInventoryType === "player" ? "other" : "player",
-                        amount: amountToTransfer,
-                    };
-
-                    targetSlot = this.findNextAvailableSlot(targetInventory);
-                    if (targetSlot === null) {
-                        this.inventoryError(item.slot);
-                        return;
-                    }
-
-                    targetInventory[targetSlot] = newItem;
-                    newItem.slot = targetSlot;
-                } else {
-                    targetItem.amount += amountToTransfer;
-                    targetSlot = targetItem.slot;
-                }
-            }
-
-            sourceItem.amount -= amountToTransfer;
-
-            if (sourceItem.amount <= 0) {
-                delete sourceInventory[item.slot];
-            }
-
-            this.postInventoryData(sourceInventoryType, sourceInventoryType === "player" ? "other" : "player", item.slot, targetSlot, sourceItem.amount, amountToTransfer);
-        },
-        startDrag(event, slot, inventoryType) {
-            event.preventDefault();
-            const item = this.getItemInSlot(slot, inventoryType);
-            if (!item) return;
-            const slotElement = event.target.closest(".item-slot");
-            if (!slotElement) return;
-            const ghostElement = this.createGhostElement(slotElement);
-            document.body.appendChild(ghostElement);
-            const offsetX = ghostElement.offsetWidth / 2;
-            const offsetY = ghostElement.offsetHeight / 2;
-            ghostElement.style.left = `${event.clientX - offsetX}px`;
-            ghostElement.style.top = `${event.clientY - offsetY}px`;
-            this.ghostElement = ghostElement;
-            this.currentlyDraggingItem = item;
-            this.currentlyDraggingSlot = slot;
-            this.dragStartX = event.clientX;
-            this.dragStartY = event.clientY;
-            this.dragStartInventoryType = inventoryType;
-            this.showContextMenu = false;
-        },
-        createGhostElement(slotElement) {
-            const ghostElement = slotElement.cloneNode(true);
-            ghostElement.style.position = "absolute";
-            ghostElement.style.pointerEvents = "none";
-            ghostElement.style.opacity = "0.7";
-            ghostElement.style.zIndex = "1000";
-            ghostElement.style.width = getComputedStyle(slotElement).width;
-            ghostElement.style.height = getComputedStyle(slotElement).height;
-            ghostElement.style.boxSizing = "border-box";
-            return ghostElement;
-        },
-        drag(event) {
-            if (!this.currentlyDraggingItem) return;
-            const centeredX = event.clientX - this.ghostElement.offsetWidth / 2;
-            const centeredY = event.clientY - this.ghostElement.offsetHeight / 2;
-            this.ghostElement.style.left = `${centeredX}px`;
-            this.ghostElement.style.top = `${centeredY}px`;
-        },
-        endDrag(event) {
-            if (!this.currentlyDraggingItem) {
-                return;
-            }
-
-            const elementsUnderCursor = document.elementsFromPoint(event.clientX, event.clientY);
-
-            const playerSlotElement = elementsUnderCursor.find((el) => el.classList.contains("item-slot") && el.closest(".player-inventory-section"));
-
-            const otherSlotElement = elementsUnderCursor.find((el) => el.classList.contains("item-slot") && el.closest(".other-inventory-section"));
-
-            if (playerSlotElement) {
-                const targetSlot = Number(playerSlotElement.dataset.slot);
-                if (targetSlot && !(targetSlot === this.currentlyDraggingSlot && this.dragStartInventoryType === "player")) {
-                    this.handleDropOnPlayerSlot(targetSlot);
-                }
-            } else if (otherSlotElement) {
-                const targetSlot = Number(otherSlotElement.dataset.slot);
-                if (targetSlot && !(targetSlot === this.currentlyDraggingSlot && this.dragStartInventoryType === "other")) {
-                    this.handleDropOnOtherSlot(targetSlot);
-                }
-            } else if (this.isOtherInventoryEmpty && this.dragStartInventoryType === "player") {
-                const isOverInventoryGrid = elementsUnderCursor.some((el) => el.classList.contains("inventory-grid") || el.classList.contains("item-grid"));
-
-                if (!isOverInventoryGrid) {
-                    this.handleDropOnInventoryContainer();
-                }
-            }
-
-            this.clearDragData();
-        },
-        handleDropOnPlayerSlot(targetSlot) {
-            if (this.isShopInventory && this.dragStartInventoryType === "other") {
-                const { currentlyDraggingSlot, currentlyDraggingItem, transferAmount } = this;
-                const targetInventory = this.getInventoryByType("player");
-                const targetItem = targetInventory[targetSlot];
-                if ((targetItem && targetItem.name !== currentlyDraggingItem.name) || (targetItem && targetItem.name === currentlyDraggingItem.name && currentlyDraggingItem.unique)) {
-                    this.inventoryError(currentlyDraggingSlot);
-                    return;
-                }
-                this.handlePurchase(targetSlot, currentlyDraggingSlot, currentlyDraggingItem, transferAmount);
-            } else {
-                this.handleItemDrop("player", targetSlot);
-            }
-        },
-        handleDropOnOtherSlot(targetSlot) {
-            this.handleItemDrop("other", targetSlot);
-        },
-        async handleDropOnInventoryContainer() {
-            if (this.isOtherInventoryEmpty && this.dragStartInventoryType === "player") {
-                const newItem = {
-                    ...this.currentlyDraggingItem,
-                    amount: this.currentlyDraggingItem.amount,
-                    slot: 1,
-                    inventory: "other",
-                };
-                const draggingItem = this.currentlyDraggingItem;
-                try {
-                    const response = await axios.post("https://qb-inventory/DropItem", {
-                        ...newItem,
-                        fromSlot: this.currentlyDraggingSlot,
-                    });
-
-                    if (response.data) {
-                        this.otherInventory[1] = newItem;
-                        const draggingItemKey = Object.keys(this.playerInventory).find((key) => this.playerInventory[key] === draggingItem);
-                        if (draggingItemKey) {
-                            delete this.playerInventory[draggingItemKey];
-                        }
-                        this.otherInventoryName = response.data;
-                        this.otherInventoryLabel = response.data;
-                        this.isOtherInventoryEmpty = false;
-                        this.clearDragData();
-                    }
-                } catch (error) {
-                    this.inventoryError(this.currentlyDraggingSlot);
-                }
-            }
-            this.clearDragData();
-        },
-        clearDragData() {
-            if (this.ghostElement) {
-                document.body.removeChild(this.ghostElement);
-                this.ghostElement = null;
-            }
-            this.currentlyDraggingItem = null;
-            this.currentlyDraggingSlot = null;
-        },
-        getInventoryByType(inventoryType) {
-            return inventoryType === "player" ? this.playerInventory : this.otherInventory;
-        },
-        handleItemDrop(targetInventoryType, targetSlot) {
-            try {
-                const isShop = this.otherInventoryName.indexOf("shop-");
-                if (this.dragStartInventoryType === "other" && targetInventoryType === "other" && isShop !== -1) {
-                    return;
-                }
-
-                const targetSlotNumber = parseInt(targetSlot, 10);
-                if (isNaN(targetSlotNumber)) {
-                    throw new Error("Invalid target slot number");
-                }
-
-                const sourceInventory = this.getInventoryByType(this.dragStartInventoryType);
-                const targetInventory = this.getInventoryByType(targetInventoryType);
-
-                const sourceItem = sourceInventory[this.currentlyDraggingSlot];
-                if (!sourceItem) {
-                    throw new Error("No item in the source slot to transfer");
-                }
-
-                const amountToTransfer = this.transferAmount !== null ? this.transferAmount : sourceItem.amount;
-                if (sourceItem.amount < amountToTransfer) {
-                    throw new Error("Insufficient amount of item in source inventory");
-                }
-
-                if (targetInventoryType !== this.dragStartInventoryType) {
-                    if (targetInventoryType == "other") {
-                        const totalWeightAfterTransfer = this.otherInventoryWeight + sourceItem.weight * amountToTransfer;
-                        if (totalWeightAfterTransfer > this.otherInventoryMaxWeight) {
-                            throw new Error("Insufficient weight capacity in target inventory");
-                        }
-                    } else if (targetInventoryType == "player") {
-                        const totalWeightAfterTransfer = this.playerWeight + sourceItem.weight * amountToTransfer;
-                        if (totalWeightAfterTransfer > this.maxWeight) {
-                            throw new Error("Insufficient weight capacity in player inventory");
-                        }
-                    }
-                }
-
-                const targetItem = targetInventory[targetSlotNumber];
-
-                if (targetItem) {
-                    if (sourceItem.name === targetItem.name && targetItem.unique) {
-                        this.inventoryError(this.currentlyDraggingSlot);
-                        return;
-                    }
-                    if (sourceItem.name === targetItem.name && !targetItem.unique) {
-                        targetItem.amount += amountToTransfer;
-                        sourceItem.amount -= amountToTransfer;
-                        if (sourceItem.amount <= 0) {
-                            delete sourceInventory[this.currentlyDraggingSlot];
-                        }
-                        this.postInventoryData(this.dragStartInventoryType, targetInventoryType, this.currentlyDraggingSlot, targetSlotNumber, sourceItem.amount, amountToTransfer);
-                    } else {
-                        sourceInventory[this.currentlyDraggingSlot] = targetItem;
-                        targetInventory[targetSlotNumber] = sourceItem;
-                        sourceInventory[this.currentlyDraggingSlot].slot = this.currentlyDraggingSlot;
-                        targetInventory[targetSlotNumber].slot = targetSlotNumber;
-                        this.postInventoryData(this.dragStartInventoryType, targetInventoryType, this.currentlyDraggingSlot, targetSlotNumber, sourceItem.amount, targetItem.amount);
-                    }
-                } else {
-                    sourceItem.amount -= amountToTransfer;
-                    if (sourceItem.amount <= 0) {
-                        delete sourceInventory[this.currentlyDraggingSlot];
-                    }
-                    targetInventory[targetSlotNumber] = { ...sourceItem, amount: amountToTransfer, slot: targetSlotNumber };
-                    this.postInventoryData(this.dragStartInventoryType, targetInventoryType, this.currentlyDraggingSlot, targetSlotNumber, sourceItem.amount, amountToTransfer);
-                }
-            } catch (error) {
-                console.error(error.message);
-                this.inventoryError(this.currentlyDraggingSlot);
-            } finally {
-                this.clearDragData();
-            }
-        },
-        async handlePurchase(targetSlot, sourceSlot, sourceItem, transferAmount) {
-            try {
-                const response = await axios.post("https://qb-inventory/AttemptPurchase", {
-                    item: sourceItem,
-                    amount: transferAmount || sourceItem.amount,
-                    shop: this.otherInventoryName,
-                });
-                if (response.data) {
-                    const sourceInventory = this.getInventoryByType("other");
-                    const targetInventory = this.getInventoryByType("player");
-                    const amountToTransfer = transferAmount !== null ? transferAmount : sourceItem.amount;
-                    if (sourceItem.amount < amountToTransfer) {
-                        this.inventoryError(sourceSlot, "other");
-                        return;
-                    }
-                    let targetItem = targetInventory[targetSlot];
-                    if (!targetItem || targetItem.name !== sourceItem.name) {
-                        let foundSlot = Object.keys(targetInventory).find((slot) => targetInventory[slot] && targetInventory[slot].name === sourceItem.name);
-                        if (foundSlot) {
-                            targetInventory[foundSlot].amount += amountToTransfer;
-                        } else {
-                            const targetInventoryKeys = Object.keys(targetInventory);
-                            if (targetInventoryKeys.length < this.totalSlots) {
-                                let freeSlot = Array.from({ length: this.totalSlots }, (_, i) => i + 1).find((i) => !(i in targetInventory));
-                                targetInventory[freeSlot] = {
-                                    ...sourceItem,
-                                    amount: amountToTransfer,
-                                };
-                            } else {
-                                this.inventoryError(sourceSlot, "other");
-                                return;
-                            }
-                        }
-                    } else {
-                        targetItem.amount += amountToTransfer;
-                    }
-                    sourceItem.amount -= amountToTransfer;
-                    if (sourceItem.amount <= 0) {
-                        delete sourceInventory[sourceSlot];
-                    }
-                } else {
-                    this.inventoryError(sourceSlot, "other");
-                }
-            } catch (error) {
-                this.inventoryError(sourceSlot, "other");
-            }
-        },
-        async dropItem(item, quantity) {
-            if (item && item.name) {
-                const playerItemKey = Object.keys(this.playerInventory).find((key) => this.playerInventory[key] && this.playerInventory[key].slot === item.slot);
-                if (playerItemKey) {
-                    let amountToGive;
-
-                    if (typeof quantity === "string") {
-                        switch (quantity) {
-                            case "half":
-                                amountToGive = Math.ceil(item.amount / 2);
-                                break;
-                            case "all":
-                                amountToGive = item.amount;
-                                break;
-                            default:
-                                console.error("Invalid quantity specified.");
-                                return;
-                        }
-                    } else if (typeof quantity === "number" && quantity > 0) {
-                        amountToGive = quantity;
-                    } else {
-                        console.error("Invalid quantity type specified.");
-                        return;
-                    }
-
-                    if (amountToGive > item.amount) {
-                        amountToGive = item.amount;
-                    }
-
-                    const newItem = {
-                        ...item,
-                        amount: amountToGive,
-                        slot: 1,
-                        inventory: "other",
-                    };
-
-                    try {
-                        const response = await axios.post("https://qb-inventory/DropItem", {
-                            ...newItem,
-                            fromSlot: item.slot,
-                        });
-
-                        if (response.data) {
-                            delete this.playerInventory[playerItemKey];
-                            this.otherInventory[1] = newItem;
-                            this.otherInventoryName = response.data;
-                            this.otherInventoryLabel = response.data;
-                            this.isOtherInventoryEmpty = false;
-                        }
-                    } catch (error) {
-                        this.inventoryError(item.slot);
-                    }
-                }
-            }
-            this.showContextMenu = false;
-        },
-        async useItem(item) {
-            if (!item || item.useable === false) {
-                return;
-            }
-            const playerItemKey = Object.keys(this.playerInventory).find((key) => this.playerInventory[key] && this.playerInventory[key].slot === item.slot);
-            if (playerItemKey) {
-                try {
-                    await axios.post("https://qb-inventory/UseItem", {
-                        inventory: "player",
-                        item: item,
-                    });
-                    if (item.shouldClose) {
-                        this.closeInventory();
-                    }
-                } catch (error) {
-                    console.error("Error using the item: ", error);
-                }
-            }
-            this.showContextMenu = false;
-        },
-        showContextMenuOptions(event, item) {
-            event.preventDefault();
-            if (this.contextMenuItem && this.contextMenuItem.name === item.name && this.showContextMenu) {
-                this.showContextMenu = false;
-                this.contextMenuItem = null;
-            } else {
-                if (item.inventory === "other") {
-                    const matchingItemKey = Object.keys(this.playerInventory).find((key) => this.playerInventory[key].name === item.name);
-                    const matchingItem = this.playerInventory[matchingItemKey];
-
-                    if (matchingItem && matchingItem.unique) {
-                        const newItemKey = Object.keys(this.playerInventory).length + 1;
-                        const newItem = {
-                            ...item,
-                            inventory: "player",
-                            amount: 1,
-                        };
-                        this.playerInventory[newItemKey] = newItem;
-                    } else if (matchingItem) {
-                        matchingItem.amount++;
-                    } else {
-                        const newItemKey = Object.keys(this.playerInventory).length + 1;
-                        const newItem = {
-                            ...item,
-                            inventory: "player",
-                            amount: 1,
-                        };
-                        this.playerInventory[newItemKey] = newItem;
-                    }
-                    item.amount--;
-
-                    if (item.amount <= 0) {
-                        const itemKey = Object.keys(this.otherInventory).find((key) => this.otherInventory[key] === item);
-                        if (itemKey) {
-                            delete this.otherInventory[itemKey];
-                        }
-                    }
-                }
-                const menuLeft = event.clientX;
-                const menuTop = event.clientY;
-                this.showContextMenu = true;
-                this.contextMenuPosition = {
-                    top: `${menuTop}px`,
-                    left: `${menuLeft}px`,
-                };
-                this.contextMenuItem = item;
-            }
-        },
-        async giveItem(item, quantity) {
-            if (item && item.name) {
-                const selectedItem = item;
-                const playerHasItem = Object.values(this.playerInventory).some((invItem) => invItem && invItem.name === selectedItem.name);
-
-                if (playerHasItem) {
-                    let amountToGive;
-                    if (typeof quantity === "string") {
-                        switch (quantity) {
-                            case "half":
-                                amountToGive = Math.ceil(selectedItem.amount / 2);
-                                break;
-                            case "all":
-                                amountToGive = selectedItem.amount;
-                                break;
-                            default:
-                                console.error("Invalid quantity specified.");
-                                return;
-                        }
-                    } else {
-                        amountToGive = quantity;
-                    }
-
-                    if (amountToGive > selectedItem.amount) {
-                        console.error("Specified quantity exceeds available amount.");
-                        return;
-                    }
-
-                    try {
-                        const response = await axios.post("https://qb-inventory/GiveItem", {
-                            item: selectedItem,
-                            amount: amountToGive,
-                            slot: selectedItem.slot,
-                            info: selectedItem.info,
-                        });
-                        if (!response.data) return;
-
-                        this.playerInventory[selectedItem.slot].amount -= amountToGive;
-                        if (this.playerInventory[selectedItem.slot].amount === 0) {
-                            delete this.playerInventory[selectedItem.slot];
-                        }
-                    } catch (error) {
-                        console.error("An error occurred while giving the item:", error);
-                    }
-                } else {
-                    console.error("Player does not have the item in their inventory. Item cannot be given.");
-                }
-            }
-            this.showContextMenu = false;
-        },
-        findNextAvailableSlot(inventory) {
-            for (let slot = 1; slot <= this.totalSlots; slot++) {
-                if (!inventory[slot]) {
-                    return slot;
-                }
-            }
-            return null;
-        },
-        splitAndPlaceItem(item, inventoryType) {
-            const inventoryRef = inventoryType === "player" ? this.playerInventory : this.otherInventory;
-            if (item && item.amount > 1) {
-                const originalSlot = Object.keys(inventoryRef).find((key) => inventoryRef[key] === item);
-                if (originalSlot !== undefined) {
-                    const newItem = { ...item, amount: Math.ceil(item.amount / 2) };
-                    const nextSlot = this.findNextAvailableSlot(inventoryRef);
-                    if (nextSlot !== null) {
-                        inventoryRef[nextSlot] = newItem;
-                        inventoryRef[originalSlot] = { ...item, amount: Math.floor(item.amount / 2) };
-                        this.postInventoryData(inventoryType, inventoryType, originalSlot, nextSlot, item.amount, newItem.amount);
-                    }
-                }
-            }
-            this.showContextMenu = false;
-        },
-        toggleHotbar(data) {
-            if (data.open) {
-                this.hotbarItems = data.items;
-                this.showHotbar = true;
-            } else {
-                this.showHotbar = false;
-                this.hotbarItems = [];
-            }
-        },
-        showItemNotification(itemData) {
-            this.notificationText = itemData.item.label;
-            this.notificationImage = "images/" + itemData.item.image;
-            this.notificationType = itemData.type === "add" ? "Received" : itemData.type === "use" ? "Used" : "Removed";
-            this.notificationAmount = itemData.amount || 1;
-            this.showNotification = true;
-            setTimeout(() => {
-                this.showNotification = false;
-            }, 3000);
-        },
-        showRequiredItem(data) {
-            if (data.toggle) {
-                this.requiredItems = data.items;
-                this.showRequiredItems = true;
-            } else {
-                setTimeout(() => {
-                    this.showRequiredItems = false;
-                    this.requiredItems = [];
-                }, 100);
-            }
-        },
-        inventoryError(slot, inventory = "player") {
-            const slotElement = document.querySelector(`.${inventory == "player" ? "player" : "other"}-inventory-section [data-slot="${slot}"]`);
-            if (slotElement) {
-                slotElement.classList.add("error");
-            }
-            axios.post("https://qb-inventory/PlayDropFail", {}).catch((error) => {
-                console.error("Error playing drop fail:", error);
-            });
-            setTimeout(() => {
-                if (slotElement) {
-                    slotElement.classList.remove("error");
-                }
-            }, 1000);
-        },
-        copySerial() {
-            if (!this.contextMenuItem) {
-                return;
-            }
-            const item = this.contextMenuItem;
-            if (item) {
-                const el = document.createElement("textarea");
-                el.value = item.info.serie;
-                document.body.appendChild(el);
-                el.select();
-                document.execCommand("copy");
-                document.body.removeChild(el);
-            }
-        },
-        openWeaponAttachments() {
-            if (!this.contextMenuItem) {
-                return;
-            }
-            if (!this.showWeaponAttachments) {
-                this.selectedWeapon = this.contextMenuItem;
-                this.showWeaponAttachments = true;
-                axios
-                    .post("https://qb-inventory/GetWeaponData", JSON.stringify({ weapon: this.selectedWeapon.name, ItemData: this.selectedWeapon }))
-                    .then((response) => {
-                        const data = response.data;
-                        if (data.AttachmentData !== null && data.AttachmentData !== undefined) {
-                            if (data.AttachmentData.length > 0) {
-                                this.selectedWeaponAttachments = data.AttachmentData;
-                            }
-                        }
-                    })
-                    .catch((error) => {
-                        console.error(error);
-                    });
-            } else {
-                this.showWeaponAttachments = false;
-                this.selectedWeapon = null;
-                this.selectedWeaponAttachments = [];
-            }
-        },
-        removeAttachment(attachment) {
-            if (!this.selectedWeapon) {
-                return;
-            }
-            const index = this.selectedWeaponAttachments.indexOf(attachment);
-            if (index !== -1) {
-                this.selectedWeaponAttachments.splice(index, 1);
-            }
-            axios
-                .post("https://qb-inventory/RemoveAttachment", JSON.stringify({ AttachmentData: attachment, WeaponData: this.selectedWeapon }))
-                .then((response) => {
-                    this.selectedWeapon = response.data.WeaponData;
-                    if (response.data.Attachments) {
-                        this.selectedWeaponAttachments = response.data.Attachments;
-                    }
-                    const nextSlot = this.findNextAvailableSlot(this.playerInventory);
-                    if (nextSlot !== null) {
-                        response.data.itemInfo.amount = 1;
-                        this.playerInventory[nextSlot] = response.data.itemInfo;
-                    }
-                })
-                .catch((error) => {
-                    console.error(error);
-                    this.selectedWeaponAttachments.splice(index, 0, attachment);
-                });
-        },
-        generateTooltipContent(item) {
-            if (!item) {
-                return "";
-            }
-            let content = `<div class="custom-tooltip"><div class="tooltip-header">${item.label}</div><hr class="tooltip-divider">`;
-            const description = item.info && item.info.description ? item.info.description.replace(/\n/g, "<br>") : item.description ? item.description.replace(/\n/g, "<br>") : "No description available.";
-            if (item.info && Object.keys(item.info).length > 0 && item.info.display !== false) {
-                for (const [key, value] of Object.entries(item.info)) {
-                    if (key !== "description" && key !== "display") {
-                        let valueStr = value;
-                        if (key === "attachments") {
-                            valueStr = Object.keys(value).length > 0 ? "true" : "false";
-                        }
-                        content += `<div class="tooltip-info"><span class="tooltip-info-key">${this.formatKey(key)}:</span> ${valueStr}</div>`;
-                    }
-                }
-            }
-            content += `<div class="tooltip-description">${description}</div>`;
-            content += `<div class="tooltip-weight"><i class="fas fa-weight-hanging"></i> ${item.weight !== undefined && item.weight !== null ? (item.weight / 1000).toFixed(1) : "N/A"}kg</div>`;
-            content += `</div>`;
-            return content;
-        },
-        formatKey(key) {
-            return key.replace(/_/g, " ").charAt(0).toUpperCase() + key.slice(1);
-        },
-        postInventoryData(fromInventory, toInventory, fromSlot, toSlot, fromAmount, toAmount) {
-            let fromInventoryName = fromInventory === "other" ? this.otherInventoryName : fromInventory;
-            let toInventoryName = toInventory === "other" ? this.otherInventoryName : toInventory;
-
-            axios
-                .post("https://qb-inventory/SetInventoryData", {
-                    fromInventory: fromInventoryName,
-                    toInventory: toInventoryName,
-                    fromSlot,
-                    toSlot,
-                    fromAmount,
-                    toAmount,
-                })
-                .then((response) => {
-                    this.clearDragData();
-                })
-                .catch((error) => {
-                    console.error("Error posting inventory data:", error);
-                });
-        },
-    },
-    mounted() {
-        window.addEventListener("keydown", (event) => {
-            const key = event.key;
-            if (key === "Escape" || key === "Tab") {
-                if (this.isInventoryOpen) {
-                    this.closeInventory();
-                }
+    // ─────────────────────────────────────────────── input wiring
+    for (const gridId of ['player-grid', 'other-grid']) {
+        const grid = $(gridId);
+        grid.addEventListener('mousedown', e => {
+            const n = e.target.closest('.slot'); if (!n || e.button === 1) return;
+            e.preventDefault();
+            const t = n.dataset.inv, slot = Number(n.dataset.slot), item = inv(t)[slot];
+            if (e.button === 0) { if (e.shiftKey && item) splitItem(item, t); else if (item) startDrag(e, slot, t, n); }
+            else if (e.button === 2 && item) {
+                if (S.isShop && t === 'other') purchase(nextFree('player') || 1, slot, item, 1);
+                else if (S.hasOther) quickMove(item, t);
+                else showCtx(e, item);
             }
         });
+        grid.addEventListener('dblclick', e => { const n = e.target.closest('.slot'); if (!n) return; const item = inv(n.dataset.inv)[Number(n.dataset.slot)]; if (item && n.dataset.inv === 'player') useItem(item); });
+        grid.addEventListener('mouseover', e => { const n = e.target.closest('.slot'); if (!n || S.drag) return; const item = inv(n.dataset.inv)[Number(n.dataset.slot)]; if (item) showTip(e, item); });
+        grid.addEventListener('mouseout', e => { if (!e.relatedTarget || !e.relatedTarget.closest || !e.relatedTarget.closest('.slot')) hideTip(); });
+    }
+    window.addEventListener('mousemove', e => {
+        if (S.drag) { placeGhost(e); document.querySelectorAll('.slot.over').forEach(n => n.classList.remove('over')); const n = document.elementsFromPoint(e.clientX, e.clientY).find(x => x.classList && x.classList.contains('slot') && x.dataset.inv); if (n) n.classList.add('over'); }
+        else moveTip(e);
+    });
+    window.addEventListener('mouseup', endDrag);
+    window.addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('#ctx')) hideCtx(); });
+    window.addEventListener('contextmenu', e => e.preventDefault());
+    window.addEventListener('keydown', e => { if ((e.key === 'Escape' || e.key === 'Tab') && S.open) { e.preventDefault(); closeInventory(); } });
+    $('close').addEventListener('click', closeInventory);
+    $('amount').addEventListener('input', e => { const v = parseInt(e.target.value, 10); S.amount = Number.isFinite(v) && v > 0 ? v : null; markQuick(); });
+    $('amount-clear').addEventListener('click', () => { $('amount').value = ''; S.amount = null; markQuick(); });
+    document.querySelectorAll('.inv-quick-btn').forEach(b => b.addEventListener('click', () => { const v = b.dataset.amt; S.amount = v ? Number(v) : null; $('amount').value = v; markQuick(); }));
+    function markQuick() { document.querySelectorAll('.inv-quick-btn').forEach(b => b.classList.toggle('on', (b.dataset.amt || '') === (S.amount === null ? '' : String(S.amount)))); }
 
-        window.addEventListener("message", (event) => {
-            switch (event.data.action) {
-                case "open":
-                    this.openInventory(event.data);
-                    break;
-                case "close":
-                    this.closeInventory();
-                    break;
-                case "update":
-                    this.updateInventory(event.data);
-                    break;
-                case "toggleHotbar":
-                    this.toggleHotbar(event.data);
-                    break;
-                case "itemBox":
-                    this.showItemNotification(event.data);
-                    break;
-                case "requiredItem":
-                    this.showRequiredItem(event.data);
-                    break;
-                default:
-                    console.warn(`Unexpected action: ${event.data.action}`);
-            }
-        });
-    },
-    beforeUnmount() {
-        window.removeEventListener("mousemove", () => {});
-        window.removeEventListener("keydown", () => {});
-        window.removeEventListener("message", () => {});
-    },
-});
-
-InventoryContainer.use(FloatingVue);
-InventoryContainer.mount("#app");
+    // ─────────────────────────────────────────────── messages from the client script
+    window.addEventListener('message', ({ data }) => {
+        switch (data && data.action) {
+            case 'open': openInventory(data); break;
+            case 'close': closeInventory(); break;
+            case 'update': updateInventory(data); break;
+            case 'toggleHotbar': toggleHotbar(data); break;
+            case 'itemBox': itemBox(data); break;
+            case 'requiredItem': requiredItems(data); break;
+            case 'RobMoney': break;                                       // legacy, handled in Lua
+            default: if (data && data.action) console.warn('lx-inventory: unexpected action', data.action);
+        }
+    });
+    window.LXInv = { state: S, open: openInventory, update: updateInventory, hotbar: toggleHotbar, itemBox, requiredItems };  // for the browser preview
+})();
