@@ -513,6 +513,12 @@ QBCore.Functions.CreateCallback('qb-inventory:server:giveItem', function(source,
         return
     end
 
+    if not CanAddItem(target, item, giveAmount) then
+        TriggerClientEvent('QBCore:Notify', source, Lang:t('notify.gitinvfull'), 'error')
+        cb(false)
+        return
+    end
+
     local hookData = buildHookData('ItemMoved', 'player', 'player', source, target, slot, nil, amount, player, Target)
     if TriggerHook('ItemMoved', 'given', hookData) == false then cb(false) return end
 
