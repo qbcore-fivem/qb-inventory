@@ -642,7 +642,10 @@ RegisterNetEvent('qb-inventory:server:SetInventoryData', function(fromInventory,
                 moveType = 'swapped'
                 local fromItemAmount = fromItem.amount
                 local toItemAmount = toItem.amount
-                if TriggerHook('ItemMoved', moveType, hookData) == false then TriggerClientEvent('qb-inventory:client:updateInventory', src, fromInventory, toInventory, hookData.fromInventory?.items, hookData.toInventory?.items, fromSlot) return end
+                local weightChange = fromId ~= toId and fromItem.weight * fromItemAmount - toItem.weight * toItemAmount or 0
+                local fromOverweight = GetTotalWeight(hookData.fromInventory.items) - weightChange > hookData.fromInventory.maxweight
+                local toOverweight = GetTotalWeight(hookData.toInventory.items) + weightChange > hookData.toInventory.maxweight
+                if fromOverweight or toOverweight or TriggerHook('ItemMoved', moveType, hookData) == false then TriggerClientEvent('qb-inventory:client:updateInventory', src, fromInventory, toInventory, hookData.fromInventory?.items, hookData.toInventory?.items, fromSlot) return end
 
                 if RemoveItem(fromId, fromItem.name, fromItemAmount, fromSlot, 'swapped item', true) and RemoveItem(toId, toItem.name, toItemAmount, toSlot, 'swapped item', true) then
                     local fromAdded = AddItem(toId, fromItem.name, fromItemAmount, toSlot, fromItem.info, 'swapped item', true)
