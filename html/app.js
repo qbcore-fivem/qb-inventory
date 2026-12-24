@@ -752,7 +752,8 @@ const InventoryContainer = Vue.createApp({
             this.showContextMenu = false;
         },
         findNextAvailableSlot(inventory) {
-            for (let slot = 1; slot <= this.totalSlots; slot++) {
+            const maxSlots = inventory === this.otherInventory ? this.otherInventorySlots : this.totalSlots;
+            for (let slot = 1; slot <= maxSlots; slot++) {
                 if (!inventory[slot]) {
                     return slot;
                 }
